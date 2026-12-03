@@ -52,6 +52,17 @@ budget bounds the whole run, so the program always finishes far inside
 the time limit and answers every instance in format — a wrong-but-formed
 grid still counts as answered, and only a fully correct grid scores.
 
+**v2** keeps that routing and rebalances it on benchmark evidence: the
+medium tier's search is a single deep run instead of a capped search
+plus a from-scratch restart of the same tree; when probing leaves a
+giant open core in a medium puzzle, the remaining budget is spent as a
+portfolio of short seed-perturbed search restarts, then the heuristic
+chain, instead of one long burn; the heuristic engines' best grids are
+no longer fed to the search as value-order guides (measured to slow it
+down); and the largest tier's per-puzzle cap is halved — its engines
+plateau long before it — which roughly halves the whole set's wall time
+while the medium tier's cap grows to fund the portfolio.
+
 ## Verification
 
 Both dynamic programs are unit-tested against brute-force enumeration

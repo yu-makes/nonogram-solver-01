@@ -1,7 +1,11 @@
 // Nonogram solver: exact line solving by dynamic programming over block placements,
 // constraint propagation to a fixed point, probing (each unknown cell tried both ways,
 // contradictions ruled out, conclusions both trials agree on kept), then depth-first
-// search with propagation at every node when probing alone is not enough.
+// search with propagation at every node when probing alone is not enough. Where
+// probing leaves a giant open core in a middle-tier puzzle, the search budget is
+// spent as a portfolio of short, seed-perturbed restarts plus the heuristic
+// engines (placement descent and the min-conflicts flip walk), which also carry
+// the largest tier, where propagation barely bites.
 //
 // The program reads every instance under the input directory (i001, i002, ...), each
 // holding a puzzle.txt ("<width> <height>", then the row clues, then the column clues,
@@ -1043,6 +1047,25 @@ export class Solver {
     this.colBuf = new Int8Array(this.H);
     this.colOut = new Int8Array(this.H);
     this.counts = new Float64Array(Math.max(this.W, this.H));
+    // Seeded perturbation for the restart portfolio (see solve()): null is
+    // the plain v1 branching, byte for byte; a function is a PRNG stream a
+    // restart consults to sometimes take the second-best branch cell or the
+    // disfavoured value first. The seed derives only from the puzzle's size
+    // and the restart's index, so every run walks the same trees.
+    this.perturbRnd = null;
+  }
+
+  /** Arm (seed !== null) or clear (seed === null) branch perturbation. */
+  setPerturb(seed) {
+    if (seed === null) {
+      this.perturbRnd = null;
+      return;
+    }
+    let s = (0x27d4eb2f ^ Math.imul(seed + 1, 0x9e3779b9) ^ (this.W * 1315423911 + this.H * 2654435761)) >>> 0;
+    this.perturbRnd = () => {
+      s = (Math.imul(s, 1664525) + 1013904223) >>> 0;
+      return s / 4294967296;
+    };
   }
 
   get work() {
@@ -1291,6 +1314,9 @@ export class Solver {
     let cell = -1;
     let bestScore = Infinity;
     let firstValue = FILLED;
+    let cell2 = -1;
+    let bestScore2 = Infinity;
+    let firstValue2 = FILLED;
     const crossCounts = new Float64Array(bestLine.isRow ? H : W);
     const crossCells = new Int8Array(bestLine.isRow ? H : W);
     const crossOut = new Int8Array(bestLine.isRow ? H : W);
@@ -1312,15 +1338,36 @@ export class Solver {
       void crossIndex;
       const p = (pLine + pCross) / 2;
       const score = Math.abs(p - 0.5);
+      const candCell = bestLine.isRow ? bestLine.index * W + i : i * W + bestLine.index;
+      const candValue = p >= 0.5 ? FILLED : EMPTY;
       if (score < bestScore) {
+        cell2 = cell;
+        bestScore2 = bestScore;
+        firstValue2 = firstValue;
         bestScore = score;
-        cell = bestLine.isRow ? bestLine.index * W + i : i * W + bestLine.index;
-        firstValue = p >= 0.5 ? FILLED : EMPTY;
+        cell = candCell;
+        firstValue = candValue;
+      } else if (score < bestScore2) {
+        cell2 = candCell;
+        bestScore2 = score;
+        firstValue2 = candValue;
       }
     }
     // A guide grid (from the local search) outranks the counts for the
     // value order: it encodes a globally near-consistent assignment.
     if (guide !== null && cell >= 0 && guide[cell] !== UNKNOWN) firstValue = guide[cell];
+    // A perturbed restart (see setPerturb) sometimes takes the runner-up
+    // cell, or tries the disfavoured value first: the tree's size varies
+    // enormously with these choices, and a portfolio of short restarts
+    // samples that variance instead of marrying one ordering. With
+    // perturbation off this method is exactly v1's.
+    if (this.perturbRnd !== null && cell >= 0) {
+      if (cell2 >= 0 && this.perturbRnd() < 0.2) {
+        cell = cell2;
+        firstValue = firstValue2;
+      }
+      if (this.perturbRnd() < 0.25) firstValue = firstValue === FILLED ? EMPTY : FILLED;
+    }
     return { cell, firstValue };
   }
 
@@ -1369,6 +1416,62 @@ export class Solver {
   }
 
   /**
+   * The hard regime of the middle tiers: full probing left a giant open
+   * core (a thousand-plus unknowns in one component) that one depth-first
+   * burn has never finished — its tree's size varies by orders of
+   * magnitude with the branch choices, so the budget is spent as a
+   * portfolio of short restarts instead: the first with the plain
+   * ordering, the rest with seeded perturbations (see setPerturb), each
+   * capped at a slice of the work left. The heuristic chain then gets
+   * its (cheap, fast) shot, and one plain search closes with whatever
+   * budget remains. Returns a complete grid, or null.
+   */
+  hardSearch(grid, budget) {
+    const cap = (f) => Math.min(budget, Math.floor(budget * f));
+    let restarts = 0;
+    while (this.work < cap(0.85) && restarts < 16) {
+      const slice = restarts === 0 ? 1_500_000 : 1_000_000;
+      this.setPerturb(restarts === 0 ? null : restarts);
+      const found = this.search(grid, Math.min(budget, this.work + slice), 100000);
+      this.setPerturb(null);
+      if (found !== null) return found;
+      restarts++;
+    }
+    let guide = null;
+    let guideF = Infinity;
+    if (this.work < cap(0.92)) {
+      const w = { n: 0 };
+      const local = new LocalSearch(this.puzzle, w);
+      const out = {};
+      const foundLocal = local.run(25_000_000, 300, out);
+      this.work += Math.ceil(w.n * LS_UNIT);
+      if (foundLocal !== null && verifyGrid(this.puzzle, foundLocal)) return foundLocal;
+      if (out.bestGrid) {
+        guide = out.bestGrid;
+        guideF = out.bestF;
+      }
+    }
+    if (guide !== null && this.work < cap(0.96)) {
+      const w = { n: 0 };
+      const flip = new FlipSearch(this.puzzle, w);
+      const out = {};
+      const foundFlip = flip.runFrom(guide, 25_000_000, 200000, out);
+      this.work += Math.ceil(w.n * FLIP_UNIT);
+      if (foundFlip !== null && verifyGrid(this.puzzle, foundFlip)) return foundFlip;
+      if (out.bestBits && out.bestF < guideF) {
+        const g2 = new Int8Array(this.W * this.H);
+        for (let i = 0; i < g2.length; i++) g2[i] = out.bestBits[i] === 1 ? FILLED : EMPTY;
+        guide = g2;
+      }
+    }
+    if (this.work < budget) {
+      const found = this.search(grid, budget, 200000);
+      if (found !== null) return found;
+    }
+    return null;
+  }
+
+  /**
    * Solve the puzzle in stages of growing effort. Propagation and light
    * probing settle the easy puzzles outright. When few cells stay open the
    * depth-first search finishes the job; when a giant open blob remains —
@@ -1404,12 +1507,28 @@ export class Solver {
       status = this.probe(grid, cap(0.45));
       if (status === 'solved') return grid;
       if (status === 'contradiction') return null;
-      const found = this.search(grid, cap(0.65), 20000);
+      let left = 0;
+      for (let i = 0; i < grid.length; i++) if (grid[i] === UNKNOWN) left++;
+      if (left > 900) {
+        // Probing barely bit: this is the hard regime (see hardSearch).
+        // Nothing downstream in this method applies — the portfolio
+        // spends the budget itself and reports.
+        return this.hardSearch(grid, budget);
+      }
+      // Probing collapsed the puzzle to a few hundred open cells: one
+      // deep search with the whole budget finishes it. (v1 ran a capped
+      // search here and then restarted the same tree from the root with
+      // a bigger node cap, paying for the shared prefix twice.)
+      const found = this.search(grid, budget, 200000);
       if (found !== null) return found;
     }
     // The heuristic engines count in their own units; each stage runs on a
     // private counter and debits the shared one at a calibrated rate, so
     // the budget stays a single deterministic bound on the whole solve.
+    // Their best grids are kept only as fallbacks for the flip stage:
+    // measured on the hard middle tiers, a heuristic grid used as the
+    // search's value-order guide makes the search slower, not faster, so
+    // the final search below runs unguided.
     let guide = null;
     let guideF = Infinity;
     if (this.work < cap(0.55)) {
@@ -1451,7 +1570,7 @@ export class Solver {
       }
     }
     if (this.work > budget || unknown > 2500) return null;
-    return this.search(grid, budget, 60000, guide);
+    return this.search(grid, budget, 60000);
   }
 
   /** The best grid to answer with when solve() gave up: partial, unknowns empty. */
@@ -1504,9 +1623,13 @@ function main() {
     const puzzle = parsePuzzle(readFileSync(join(I, id, 'puzzle.txt'), 'utf8'));
     // Per-tier caps: the largest tier gets a leaner one — every engine's
     // evidence says its puzzles are decided early or not at all, and the
-    // saved work is pure margin against a slow grader.
+    // saved work is pure margin against a slow grader. The middle tier
+    // gets a larger one than v1's: it is where the marginal work converts
+    // (probing collapses most draws; the hard core gets a restart
+    // portfolio), while the big tier's engines plateau long before their
+    // old cap, so its cut costs nothing observed.
     const area = puzzle.width * puzzle.height;
-    const own = area > 2500 ? 5_000_000 : area > 900 ? 12_000_000 : 3_000_000;
+    const own = area > 2500 ? 2_500_000 : area > 900 ? 14_000_000 : 3_000_000;
     const { grid, work } = solvePuzzle(puzzle, Math.min(own, remaining));
     remaining -= work;
     mkdirSync(join(O, id), { recursive: true });
